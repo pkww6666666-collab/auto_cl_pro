@@ -160,17 +160,19 @@ def click_button_in_container(
     text: str,
     exact_no_space: bool = True,
     timeout_ms: int = TIMEOUT_NORMAL_MS,
+    prefer_native: bool = True,
 ) -> None:
-    """在指定顶层容器内点击按钮（自动兼容 `取 消`/`确 定` 中间空格）。"""
+    """在指定顶层容器内点击按钮（自动兼容 `取 消`/`确 定` 中间空格；优先原生点击，JS click 兜底）。"""
     target_norm = _norm_text(text)
     deadline = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
-        clicked = container.evaluate(
+        marked = container.evaluate(
             """(root, {targetNorm, exact}) => {
+                root.querySelectorAll('[data-autocl-btn]').forEach(el => el.removeAttribute('data-autocl-btn'));
                 const btns = Array.from(root.querySelectorAll('button')).filter(b => {
                     const r = b.getBoundingClientRect();
                     const cs = getComputedStyle(b);
-                    return r.width > 0 && r.height > 0 && cs.display !== 'none' && !b.disabled && !b.classList.contains('is-disabled');
+                    return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && !b.disabled && !b.classList.contains('is-disabled');
                 });
                 const match = btns.find(b => {
                     const t = (b.textContent || '').replace(/\\s+/g, '');
@@ -178,28 +180,39 @@ def click_button_in_container(
                 });
                 if (match) {
                     match.scrollIntoView({block: 'center'});
-                    match.click();
+                    match.setAttribute('data-autocl-btn', '1');
                     return true;
                 }
                 return false;
             }""",
             {"targetNorm": target_norm, "exact": exact_no_space},
         )
-        if clicked:
-            return
+        if marked:
+            if prefer_native:
+                rem_ms = max(500, min(2500, int((deadline - time.monotonic()) * 1000)))
+                try:
+                    container.locator('button[data-autocl-btn="1"]').first.click(timeout=rem_ms)
+                    return
+                except Exception:
+                    pass
+            js_clicked = container.evaluate(
+                """(root) => {
+                    const btn = root.querySelector('button[data-autocl-btn="1"]');
+                    if (!btn || btn.disabled || btn.classList.contains('is-disabled')) return false;
+                    btn.click();
+                    return true;
+                }"""
+            )
+            if js_clicked:
+                return
         time.sleep(POLL_FAST_SEC)
     raise DomTimeoutError(f"在顶层容器内未找到可点击按钮: {text!r}")
 
 
-def wait_overlay_closed(
-    page: Page,
-    title_contains: str,
-    timeout_ms: int = TIMEOUT_NORMAL_MS,
-) -> None:
-    """显式等待指定弹窗或抽屉完全关闭消失。"""
-    deadline = time.monotonic() + timeout_ms / 1000.0
-    while time.monotonic() < deadline:
-        still_open = page.evaluate(
+def is_overlay_open(page: Page, title_contains: str) -> bool:
+    """检查指定弹窗或抽屉当前是否仍处于可见打开状态。"""
+    return bool(
+        page.evaluate(
             """({overlaySel, titleContains}) => {
                 return Array.from(document.querySelectorAll(overlaySel)).some(el => {
                     const cs = getComputedStyle(el);
@@ -214,10 +227,75 @@ def wait_overlay_closed(
             }""",
             {"overlaySel": OVERLAY_SELECTORS, "titleContains": title_contains},
         )
-        if not still_open:
+    )
+
+
+def wait_overlay_closed(
+    page: Page,
+    title_contains: str,
+    timeout_ms: int = TIMEOUT_NORMAL_MS,
+) -> None:
+    """显式等待指定弹窗或抽屉完全关闭消失。"""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while time.monotonic() < deadline:
+        if not is_overlay_open(page, title_contains):
             return
         time.sleep(POLL_FAST_SEC)
     raise DomTimeoutError(f"等待弹窗/抽屉关闭超时: {title_contains!r}")
+
+
+def click_button_and_wait_overlay_closed(
+    page: Page,
+    overlay_title_contains: str,
+    btn_text: str,
+    exact_no_space: bool = True,
+    max_retries: int = 3,
+    close_timeout_ms: int = 4_000,
+    action_label: Optional[str] = None,
+) -> None:
+    """点击弹窗/抽屉内按钮并验证其真正关闭；未关闭则重新定位并重试（原生点击优先，JS click 兜底）。"""
+    label = action_label or f"点击 `{btn_text}` 关闭 `{overlay_title_contains}`"
+    last_err: Optional[Exception] = None
+
+    for attempt in range(1, max_retries + 1):
+        if not is_overlay_open(page, overlay_title_contains):
+            return
+        if attempt > 1:
+            ColorLogger.warn(f"[重试 {attempt}/{max_retries}] {label}")
+
+        try:
+            overlay = get_top_overlay(page, title_contains=overlay_title_contains, timeout_ms=3_000)
+            click_button_in_container(
+                overlay,
+                btn_text,
+                exact_no_space=exact_no_space,
+                timeout_ms=3_000,
+                prefer_native=True,
+            )
+            if attempt == max_retries:
+                # 最后一次若原生点击被遮罩/动画吞掉，短等后补一次 JS click 兜底
+                time.sleep(0.4)
+                if is_overlay_open(page, overlay_title_contains):
+                    try:
+                        overlay = get_top_overlay(page, title_contains=overlay_title_contains, timeout_ms=1_500)
+                        click_button_in_container(
+                            overlay,
+                            btn_text,
+                            exact_no_space=exact_no_space,
+                            timeout_ms=1_500,
+                            prefer_native=False,
+                        )
+                    except Exception:
+                        pass
+
+            wait_overlay_closed(page, overlay_title_contains, timeout_ms=close_timeout_ms)
+            return
+        except Exception as exc:
+            last_err = exc
+            if not is_overlay_open(page, overlay_title_contains):
+                return
+
+    raise DomTimeoutError(f"{label}失败（已重试 {max_retries} 次）: {last_err}")
 
 
 def wait_loading_done(
@@ -331,7 +409,7 @@ def cleanup_all_overlays(page: Page, max_rounds: int = OVERLAY_CLOSE_MAX_ROUNDS)
                 const vis = [];
                 for (const el of document.querySelectorAll(sels)) {
                     const cs = getComputedStyle(el);
-                    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
                     const r = el.getBoundingClientRect();
                     let ok = r.width > 80 && r.height > 80;
                     let z = parseInt(cs.zIndex, 10) || 0;
@@ -359,6 +437,19 @@ def cleanup_all_overlays(page: Page, max_rounds: int = OVERLAY_CLOSE_MAX_ROUNDS)
                 if (directClose && directClose.getBoundingClientRect().width > 0) {
                     directClose.click();
                     return 'closed_headerbtn';
+                }
+
+                const fallbackClose = Array.from(
+                    top.querySelectorAll('.el-dialog__headerbtn, .el-drawer__close-btn, .el-message-box__headerbtn, .cldrawer-dialog__header .el-icon-close, .close-btn')
+                ).find(el => {
+                    if (el.closest('.el-tag, .el-input, .el-select')) return false;
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+                });
+                if (fallbackClose) {
+                    fallbackClose.click();
+                    return 'closed_fallback_icon';
                 }
 
                 const cancelBtn = Array.from(
@@ -456,9 +547,10 @@ def get_column_selected_text(page: Page, col_title: str) -> str:
 
 
 def click_column_header_button(page: Page, col_title: str, btn_text: str) -> None:
-    """精确点击指定列标题栏内的按钮（`创意素材` 的 `清空`、`文案` 的 `乱序`/`清空`），绝不串列。"""
-    ok = page.evaluate(
+    """精确点击指定列标题栏内的按钮（`创意素材` 的 `清空`、`文案` 的 `乱序`/`清空`），原生点击优先，JS 兜底。"""
+    marked = page.evaluate(
         """({colTitle, btnNorm}) => {
+            document.querySelectorAll('[data-autocl-col-btn]').forEach(el => el.removeAttribute('data-autocl-col-btn'));
             const headers = Array.from(document.querySelectorAll('div.table-header'));
             const hit = headers.find(h => {
                 const sp = h.querySelector(':scope > span');
@@ -466,16 +558,33 @@ def click_column_header_button(page: Page, col_title: str, btn_text: str) -> Non
             });
             if (!hit) return false;
             const btn = Array.from(hit.querySelectorAll('button')).find(
-                b => b.getBoundingClientRect().width > 0 && (b.textContent || '').replace(/\\s+/g, '') === btnNorm
+                b => b.getBoundingClientRect().width > 0 && !b.disabled && !b.classList.contains('is-disabled')
+                    && (b.textContent || '').replace(/\\s+/g, '') === btnNorm
             );
             if (!btn) return false;
-            btn.click();
+            btn.scrollIntoView({block: 'center'});
+            btn.setAttribute('data-autocl-col-btn', '1');
             return true;
         }""",
         {"colTitle": col_title, "btnNorm": _norm_text(btn_text)},
     )
-    if not ok:
+    if not marked:
         raise DomTimeoutError(f"未在 `{col_title}` 列标题栏找到按钮: {btn_text!r}")
+
+    try:
+        page.locator('button[data-autocl-col-btn="1"]').first.click(timeout=2_500)
+        return
+    except Exception:
+        js_ok = page.evaluate(
+            """() => {
+                const btn = document.querySelector('button[data-autocl-col-btn="1"]');
+                if (!btn) return false;
+                btn.click();
+                return true;
+            }"""
+        )
+        if not js_ok:
+            raise DomTimeoutError(f"点击 `{col_title}` 列标题栏按钮失败: {btn_text!r}")
 
 
 def get_copywriting_add_button(page: Page) -> Locator:

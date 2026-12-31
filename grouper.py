@@ -13,8 +13,9 @@ from typing import Sequence
 from config import ACCOUNTS_PER_GROUP, LOGS_DIR
 from reporters import ColorLogger
 
-_ACCOUNT_SPLIT_RE = re.compile(r"[\s,，;；|]+")
-_PURE_DIGITS_RE = re.compile(r"^\d+$")
+_ACCOUNT_SPLIT_RE = re.compile(r"[\s,，;；|｜、]+")
+_PURE_DIGITS_RE = re.compile(r"^[0-9]+$")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]+")
 _PUNCT_STRIP_RE = re.compile(r"[\s:：,，.。!！?？;；、~～·•\-—_《》〈〉「」『』【】()（）\[\]\"'“”‘’]+")
 _VIDEO_EXT_RE = re.compile(r"\.(mp4|mov|mkv|avi|flv|wmv|webm)$", re.IGNORECASE)
 _MATERIAL_SUFFIX_RE = re.compile(
@@ -132,13 +133,14 @@ def parse_accounts_file(path: Path) -> tuple[list[str], int, list[str]]:
     raw_count = 0
 
     for line_no, raw_line in enumerate(content.splitlines(), start=1):
-        stripped = raw_line.strip()
-        if not stripped:
+        stripped = _ZERO_WIDTH_RE.sub("", raw_line).strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        for token in (t.strip() for t in _ACCOUNT_SPLIT_RE.split(stripped) if t.strip()):
+        for raw_token in (t.strip() for t in _ACCOUNT_SPLIT_RE.split(stripped) if t.strip()):
+            token = unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", raw_token)).strip()
             if not _PURE_DIGITS_RE.fullmatch(token):
                 raise InputValidationError(
-                    f"账户文件校验失败！文件: {path}，第 {line_no} 行存在非纯数字内容: {token!r}（原行: {raw_line.strip()!r}）"
+                    f"账户文件校验失败！文件: {path}，第 {line_no} 行存在非纯数字内容: {raw_token!r}（原行: {raw_line.strip()!r}）"
                 )
             raw_count += 1
             if token in seen:
@@ -158,8 +160,8 @@ def parse_dramas_file(path: Path) -> tuple[list[str], int, list[str]]:
     raw_count = 0
 
     for raw_line in content.splitlines():
-        name = normalize_drama_text(raw_line)
-        if not name:
+        name = normalize_drama_text(_ZERO_WIDTH_RE.sub("", raw_line))
+        if not name or name.startswith("#"):
             continue
         raw_count += 1
         if name in seen:
@@ -249,22 +251,50 @@ def load_paired_csv(path: Path, accounts_per_group: int = ACCOUNTS_PER_GROUP) ->
         raise InputValidationError(f"配对表缺少必需列 group_index/drama_name/account_ids: {path}")
 
     groups: list[PairedGroup] = []
+    seen_group_indices: set[int] = set()
+    seen_accounts: dict[str, int] = {}
+
     for row_no, row in enumerate(reader, start=2):
-        idx_str = (row.get("group_index") or "").strip()
-        drama = normalize_drama_text(row.get("drama_name") or "")
+        idx_str = unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", row.get("group_index") or "")).strip()
+        drama = normalize_drama_text(_ZERO_WIDTH_RE.sub("", row.get("drama_name") or ""))
         acc_str = (row.get("account_ids") or "").strip()
         if not idx_str and not drama and not acc_str:
             continue
         if not _PURE_DIGITS_RE.fullmatch(idx_str):
             raise InputValidationError(f"配对表 {path} 第 {row_no} 行 group_index 非法: {idx_str!r}")
+        grp_idx = int(idx_str)
+        if grp_idx < 1:
+            raise InputValidationError(f"配对表 {path} 第 {row_no} 行 group_index 必须 >= 1: {grp_idx}")
+        if grp_idx in seen_group_indices:
+            raise InputValidationError(f"配对表 {path} 第 {row_no} 行存在重复 group_index: {grp_idx}")
+        seen_group_indices.add(grp_idx)
+
         if not drama:
             raise InputValidationError(f"配对表 {path} 第 {row_no} 行 drama_name 为空")
-        accs = [a.strip() for a in acc_str.split("|") if a.strip()]
-        if len(accs) != accounts_per_group or any(not _PURE_DIGITS_RE.fullmatch(a) for a in accs):
+        accs = [
+            unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", a)).strip()
+            for a in acc_str.split("|")
+            if a.strip()
+        ]
+        if len(accs) != accounts_per_group:
             raise InputValidationError(
-                f"配对表 {path} 第 {row_no} 行 account_ids 必须为 {accounts_per_group} 个纯数字 ID（用 | 分隔），实际: {acc_str!r}"
+                f"配对表 {path} 第 {row_no} 行每组为 {len(accs)} 户，"
+                f"与当前 settings.ini 的 accounts_per_group={accounts_per_group} 不一致（实际: {acc_str!r}）"
             )
-        groups.append(PairedGroup(int(idx_str), drama, accs))
+        if any(not _PURE_DIGITS_RE.fullmatch(a) for a in accs):
+            raise InputValidationError(
+                f"配对表 {path} 第 {row_no} 行 account_ids 存在非纯数字 ID（用 | 分隔），实际: {acc_str!r}"
+            )
+        if len(set(accs)) != len(accs):
+            raise InputValidationError(f"配对表 {path} 第 {row_no} 行组内存在重复账户 ID: {acc_str!r}")
+        for a in accs:
+            if a in seen_accounts:
+                raise InputValidationError(
+                    f"配对表 {path} 第 {row_no} 行账户 {a} 与第 {seen_accounts[a]} 组重复（严禁跨组重复分配同一账户）"
+                )
+            seen_accounts[a] = grp_idx
+
+        groups.append(PairedGroup(grp_idx, drama, accs))
     return groups
 
 

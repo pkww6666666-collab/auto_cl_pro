@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import configparser
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
+
+from reporters import ColorLogger
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 LOGS_DIR = PROJECT_ROOT / "logs"
@@ -88,9 +91,18 @@ def _resolve_datetime_expr(expr: str, is_end: bool) -> str:
         dt = datetime.now() - timedelta(days=int(m_rel.group(1)))
         return dt.strftime("%Y-%m-%d 23:59:59" if is_end else "%Y-%m-%d 00:00:00")
     if _DATE_ONLY_RE.fullmatch(raw):
+        try:
+            datetime.strptime(raw, "%Y-%m-%d")
+        except ValueError as exc:
+            raise SettingsValidationError(f"上传时间日期非法（不存在的日历日期）: {raw!r}") from exc
         return f"{raw} {'23:59:59' if is_end else '00:00:00'}"
     if _DATETIME_RE.fullmatch(raw):
-        return re.sub(r"\s+", " ", raw)
+        norm = re.sub(r"\s+", " ", raw)
+        try:
+            datetime.strptime(norm, "%Y-%m-%d %H:%M:%S")
+        except ValueError as exc:
+            raise SettingsValidationError(f"上传时间非法（不存在的日期或时刻）: {raw!r}") from exc
+        return norm
     raise SettingsValidationError(
         f"上传时间格式非法: {raw!r}（支持 YYYY-MM-DD、YYYY-MM-DD HH:MM:SS、today、-30d 或留空）"
     )
@@ -140,11 +152,31 @@ class AppSettings:
         return _resolve_datetime_expr(self.upload_end_expr, is_end=True)
 
 
+_KNOWN_SETTINGS_SCHEMA: dict[str, set[str]] = {
+    "strategy": {"strategy_group", "roi_target", "pay_mode"},
+    "material": {"material_dirs", "upload_start_time", "upload_end_time", "usage_status"},
+    "copywriting": {"category", "reset_on_batch_start", "select_count", "group_limit"},
+    "drama": {"search_type", "sync_mode", "sync_count", "version_keyword"},
+    "batch": {"accounts_per_group", "max_materials_per_group"},
+}
+
+
 def load_settings(path: Path = DEFAULT_SETTINGS_FILE) -> AppSettings:
     """读取并严格校验 settings.ini。"""
     text = _read_ini_auto_encoding(path)
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+    # 仅允许行首注释（默认 comment_prefixes=('#', ';')），禁用行内注释防止 material_dirs 中的 ';' 被静默截断
+    parser = configparser.ConfigParser(inline_comment_prefixes=())
     parser.read_string(text)
+
+    for sec in parser.sections():
+        if sec not in _KNOWN_SETTINGS_SCHEMA:
+            ColorLogger.warn(f"配置文件包含未知配置段 [{sec}]，已忽略（请确认是否拼写错误）")
+            continue
+        unknown_keys = sorted(set(parser.options(sec)) - _KNOWN_SETTINGS_SCHEMA[sec])
+        if unknown_keys:
+            ColorLogger.warn(
+                f"配置文件 [{sec}] 包含未知配置项: {', '.join(unknown_keys)}（将忽略，请确认是否拼写错误）"
+            )
 
     def _get(section: str, key: str, default: str = "") -> str:
         return parser.get(section, key).strip() if parser.has_option(section, key) else default
@@ -173,6 +205,11 @@ def load_settings(path: Path = DEFAULT_SETTINGS_FILE) -> AppSettings:
         roi_target: Optional[float] = None
     elif roi_raw.lower() == "auto":
         roi_target = _extract_roi_from_strategy(strategy_group)
+        if roi_target is None or not math.isfinite(roi_target) or roi_target <= 0:
+            raise SettingsValidationError(
+                f"[strategy] roi_target=auto 无法从策略组 {strategy_group!r} 末尾提取有效正数 ROI；"
+                "请直接填写具体数字（如 0.95）或留空以显式关闭 ROI 校验"
+            )
     else:
         try:
             roi_target = float(roi_raw)
@@ -180,6 +217,10 @@ def load_settings(path: Path = DEFAULT_SETTINGS_FILE) -> AppSettings:
             raise SettingsValidationError(
                 f"[strategy] roi_target 必须为数字、auto 或留空，当前: {roi_raw!r}"
             ) from exc
+        if not math.isfinite(roi_target) or roi_target <= 0:
+            raise SettingsValidationError(
+                f"[strategy] roi_target 必须为大于 0 的有限数字，当前: {roi_raw!r}"
+            )
 
     pay_mode = _get("strategy", "pay_mode", PAY_MODE_TARGET)
 
@@ -191,8 +232,12 @@ def load_settings(path: Path = DEFAULT_SETTINGS_FILE) -> AppSettings:
 
     upload_start_expr = _get("material", "upload_start_time", "")
     upload_end_expr = _get("material", "upload_end_time", "today")
-    _resolve_datetime_expr(upload_start_expr, is_end=False)
-    _resolve_datetime_expr(upload_end_expr, is_end=True)
+    resolved_start = _resolve_datetime_expr(upload_start_expr, is_end=False)
+    resolved_end = _resolve_datetime_expr(upload_end_expr, is_end=True)
+    if resolved_start and resolved_end and resolved_start > resolved_end:
+        raise SettingsValidationError(
+            f"[material] 上传开始时间 ({resolved_start}) 晚于结束时间 ({resolved_end})"
+        )
 
     usage_status = _get("material", "usage_status", MATERIAL_USAGE_STATUS) or MATERIAL_USAGE_STATUS
 
@@ -204,7 +249,11 @@ def load_settings(path: Path = DEFAULT_SETTINGS_FILE) -> AppSettings:
     cw_group_limit = _get_int("copywriting", "group_limit", COPYWRITING_GROUP_LIMIT, min_val=1)
 
     drama_search_type = _get("drama", "search_type", "短剧版本名称") or "短剧版本名称"
-    if drama_search_type not in ("短剧版本名称", "短剧名称", "短剧ID", "短剧版本ID"):
+    if drama_search_type in ("短剧ID", "短剧版本ID"):
+        raise SettingsValidationError(
+            f"[drama] search_type={drama_search_type!r} 与当前按剧名配对模式不兼容，仅支持 '短剧版本名称' 或 '短剧名称'"
+        )
+    if drama_search_type not in ("短剧版本名称", "短剧名称"):
         raise SettingsValidationError(f"[drama] search_type 非法: {drama_search_type!r}")
     drama_sync_mode = _get("drama", "sync_mode", "按短剧版本名称同步") or "按短剧版本名称同步"
     if drama_sync_mode not in ("按短剧版本名称同步", "按短剧数量同步", "全量同步"):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import sys
 from pathlib import Path
 
@@ -26,7 +27,7 @@ from grouper import (
     pair_accounts_and_dramas,
     print_pairing_summary,
 )
-from reporters import ColorLogger, format_duration, ts_tag
+from reporters import ColorLogger, format_duration, resolve_unique_run_ts, ts_tag
 from steps import ClBatchRunner
 
 
@@ -47,8 +48,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--yes", action="store_true", help="跳过终端 y 确认直接开跑")
     parser.add_argument("--start-group", type=int, default=1, help="从指定组号开始续跑（默认 1）")
+    parser.add_argument("--end-group", type=int, default=None, help="执行到指定组号为止（含，默认跑至末尾）")
+    parser.add_argument(
+        "--force-resubmit",
+        action="store_true",
+        help="允许 --paired 续跑模式下重提历史上已记录为已转后台提交的组",
+    )
     parser.add_argument("--cdp", type=str, default=DEFAULT_CDP_URL, help=f"Chrome CDP 地址（默认 {DEFAULT_CDP_URL}）")
     return parser
+
+
+def _load_submitted_live_history(logs_dir: Path) -> dict[tuple[str, str], str]:
+    """扫描 logs/run_log_*.csv，返回历史上 live 模式已转后台提交的 (account_ids, drama_name) 记录。"""
+    submitted: dict[tuple[str, str], str] = {}
+    if not logs_dir.exists():
+        return submitted
+    for csv_path in sorted(logs_dir.glob("run_log_*.csv")):
+        try:
+            with open(csv_path, "r", encoding="utf-8-sig", newline="") as fp:
+                for row in csv.DictReader(fp):
+                    if (row.get("mode") or "").strip() != "live":
+                        continue
+                    if (row.get("status") or "").strip() != "已转后台提交":
+                        continue
+                    acc_ids = (row.get("account_ids") or "").strip()
+                    drama = (row.get("drama_name") or "").strip()
+                    ts_val = (row.get("timestamp") or "").strip()
+                    if acc_ids and drama:
+                        submitted[(acc_ids, drama)] = f"{csv_path.name} @ {ts_val}"
+        except Exception:
+            continue
+    return submitted
 
 
 def print_settings_summary(settings: AppSettings) -> None:
@@ -89,7 +119,13 @@ def locate_target_page(browser: Browser) -> Page:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    run_ts = ts_tag()
+    if args.start_group < 1:
+        ColorLogger.error(f"--start-group 必须 >= 1，当前: {args.start_group}")
+        return 1
+    if args.end_group is not None and args.end_group < args.start_group:
+        ColorLogger.error(f"--end-group ({args.end_group}) 不能小于 --start-group ({args.start_group})")
+        return 1
+    run_ts = resolve_unique_run_ts(LOGS_DIR, ts_tag())
 
     try:
         settings = load_settings(args.settings)
@@ -127,12 +163,47 @@ def main(argv: list[str] | None = None) -> int:
         ColorLogger.success("--pair-only 模式执行完毕，已退出。")
         return 0
 
-    pending_groups: list[PairedGroup] = [g for g in groups if g.group_index >= args.start_group]
+    pending_groups: list[PairedGroup] = [
+        g
+        for g in groups
+        if g.group_index >= args.start_group and (args.end_group is None or g.group_index <= args.end_group)
+    ]
     if not pending_groups:
-        ColorLogger.warn(f"过滤 --start-group {args.start_group} 后无可执行组，退出。")
+        ColorLogger.warn(
+            f"过滤 --start-group {args.start_group}"
+            + (f" ~ --end-group {args.end_group}" if args.end_group is not None else "")
+            + " 后无可执行组，退出。"
+        )
         return 0
 
     mode = "dry-run" if args.dry_run else "live"
+
+    # 防重复提交检查：--paired 续跑模式下自动跳过历史已提交组（可用 --force-resubmit 放行）；现场新配对仅强告警不跳过
+    if mode == "live":
+        submitted_history = _load_submitted_live_history(LOGS_DIR)
+        if submitted_history:
+            dup_hits = [
+                (g, submitted_history[(g.account_ids_joined, g.drama_name)])
+                for g in pending_groups
+                if (g.account_ids_joined, g.drama_name) in submitted_history
+            ]
+            if dup_hits:
+                if args.paired is not None and not args.force_resubmit:
+                    ColorLogger.warn(
+                        f"检测到 {len(dup_hits)} 组在历史 run_log 中已成功提交审核，--paired 续跑模式将自动跳过（如需强行重提请加 --force-resubmit）："
+                    )
+                    for g, ref in dup_hits:
+                        ColorLogger.warn(f"  [自动跳过] 组 {g.group_index:02d} 《{g.drama_name}》 ({g.account_ids_joined}) ← {ref}")
+                    skip_indices = {g.group_index for g, _ in dup_hits}
+                    pending_groups = [g for g in pending_groups if g.group_index not in skip_indices]
+                    if not pending_groups:
+                        ColorLogger.warn("过滤历史已提交组后无剩余可执行组，退出。")
+                        return 0
+                else:
+                    tip = "（已开启 --force-resubmit，将照常执行）" if args.force_resubmit else "（现场新配对模式仅告警不自动跳过，请人工核对是否合法重跑）"
+                    ColorLogger.warn(f"强告警：以下 {len(dup_hits)} 组在历史 run_log 中已有 live 提交记录 {tip}：")
+                    for g, ref in dup_hits:
+                        ColorLogger.warn(f"  [历史已提交] 组 {g.group_index:02d} 《{g.drama_name}》 ({g.account_ids_joined}) ← {ref}")
     ColorLogger.info(
         f"即将以 [{mode.upper()}] 模式执行 {len(pending_groups)} 组任务"
         f"（组号: {pending_groups[0].group_index} ~ {pending_groups[-1].group_index}）"
@@ -152,7 +223,14 @@ def main(argv: list[str] | None = None) -> int:
     runner: ClBatchRunner | None = None
     try:
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(args.cdp)
+            try:
+                browser = p.chromium.connect_over_cdp(args.cdp)
+            except Exception as cdp_exc:
+                ColorLogger.error(
+                    f"无法连接到调试浏览器 ({args.cdp}): {cdp_exc}\n"
+                    "  请先双击运行 `2_启动调试Chrome.bat`，登录创量并停留在快手批量创建页后再重试。"
+                )
+                return 1
             page = locate_target_page(browser)
             ColorLogger.success(f"已接管创量页面: {page.url}")
 

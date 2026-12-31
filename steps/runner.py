@@ -130,13 +130,16 @@ class ClBatchRunner:
             if self.mode == "dry-run":
                 shot = self._take_screenshot(group, "dry_run_pass")
                 elapsed = round(time.monotonic() - start_ts, 2)
-                self.reports.record_success(
-                    group.group_index, group.drama_name, group.account_ids_joined,
-                    selected_materials, matched_drama_version, self.mode,
-                    "DRY_RUN_校验通过", elapsed, has_extra,
-                )
                 self.stats.success_count += 1
                 self.stats.total_elapsed_sec += elapsed
+                try:
+                    self.reports.record_success(
+                        group.group_index, group.drama_name, group.account_ids_joined,
+                        selected_materials, matched_drama_version, self.mode,
+                        "DRY_RUN_校验通过", elapsed, has_extra,
+                    )
+                except Exception as rep_exc:
+                    ColorLogger.error(f"第 {group.group_index} 组写入 DRY-RUN 成功报表异常（不影响成功状态）: {rep_exc}")
                 ColorLogger.success(f"第 {group.group_index} 组 DRY-RUN 校验通过（耗时 {elapsed}s），截图: {shot}")
             else:
                 def _mark_confirmed() -> None:
@@ -145,26 +148,49 @@ class ClBatchRunner:
 
                 step7_submit_and_background(self.page, self.settings, on_submit_confirmed=_mark_confirmed)
                 elapsed = round(time.monotonic() - start_ts, 2)
-                self.reports.record_success(
-                    group.group_index, group.drama_name, group.account_ids_joined,
-                    selected_materials, matched_drama_version, self.mode,
-                    "已转后台提交", elapsed, has_extra,
-                )
                 self.stats.success_count += 1
                 self.stats.total_elapsed_sec += elapsed
+                try:
+                    self.reports.record_success(
+                        group.group_index, group.drama_name, group.account_ids_joined,
+                        selected_materials, matched_drama_version, self.mode,
+                        "已转后台提交", elapsed, has_extra,
+                    )
+                except Exception as rep_exc:
+                    ColorLogger.error(f"第 {group.group_index} 组写入成功报表异常（计划已提交，不影响成功状态）: {rep_exc}")
                 ColorLogger.success(f"第 {group.group_index} 组已转后台提交（耗时 {elapsed}s）")
 
+        except KeyboardInterrupt:
+            if not submit_confirmed:
+                ColorLogger.warn(
+                    f"第 {group.group_index} 组在 [{current_step}] 被手动中断（尚未提交审核），"
+                    f"下次续跑请使用 --start-group {group.group_index}"
+                )
+            else:
+                ColorLogger.error(
+                    f"第 {group.group_index} 组在点击提交确认后被手动中断！严禁回收账户，请人工核查创量后台，"
+                    f"下次续跑请使用 --start-group {group.group_index + 1}"
+                )
+            raise
+
         except StepBusinessFailure as exc:
-            # 先截屏保留弹窗现场，再无损关闭所有浮层
+            # 先截屏保留弹窗现场，再无损关闭所有浮层（清理异常绝不掩盖原始错误与账户回收）
             shot = self._take_screenshot(group, exc.failed_step)
-            cleanup_all_overlays(self.page)
+            try:
+                cleanup_all_overlays(self.page)
+            except Exception as clean_exc:
+                ColorLogger.warn(f"清理残留浮层异常（已忽略以保护原始错误与账户回收）: {clean_exc}")
             elapsed = round(time.monotonic() - start_ts, 2)
             self.stats.total_elapsed_sec += elapsed
             self.stats.record_failure(exc.reason)
 
             if not submit_confirmed:
                 to_reuse = exc.reusable_override if exc.reusable_override is not None else group.account_ids
-                reused = self.reports.reusable_writer.add_items(to_reuse)
+                try:
+                    reused = self.reports.reusable_writer.add_items(to_reuse)
+                except Exception as reuse_exc:
+                    reused = []
+                    ColorLogger.error(f"写入可复用账户清单异常: {reuse_exc}")
                 detail_text = exc.detail
                 ColorLogger.warn(
                     f"第 {group.group_index} 组跳过 [{exc.failed_step}] {exc.reason} | 回收 {len(reused)} 户 | {detail_text}"
@@ -173,22 +199,32 @@ class ClBatchRunner:
                 detail_text = f"已点击提交确认但后续状态未知，请人工核查创量后台任务 | {exc.detail}"
                 ColorLogger.error(f"第 {group.group_index} 组提交后异常，严禁回收账户！{detail_text}")
 
-            self.reports.record_failure(
-                group.group_index, group.drama_name, group.account_ids_joined,
-                selected_materials, matched_drama_version, self.mode,
-                exc.failed_step, exc.reason, detail_text, shot, elapsed, f"失败跳过:{exc.reason}",
-            )
+            try:
+                self.reports.record_failure(
+                    group.group_index, group.drama_name, group.account_ids_joined,
+                    selected_materials, matched_drama_version, self.mode,
+                    exc.failed_step, exc.reason, detail_text, shot, elapsed, f"失败跳过:{exc.reason}",
+                )
+            except Exception as rep_exc:
+                ColorLogger.error(f"第 {group.group_index} 组写入失败报表异常（不影响继续执行后续组）: {rep_exc}")
 
         except Exception as exc:
             shot = self._take_screenshot(group, current_step)
-            cleanup_all_overlays(self.page)
+            try:
+                cleanup_all_overlays(self.page)
+            except Exception as clean_exc:
+                ColorLogger.warn(f"清理残留浮层异常（已忽略以保护原始错误与账户回收）: {clean_exc}")
             elapsed = round(time.monotonic() - start_ts, 2)
             self.stats.total_elapsed_sec += elapsed
             reason = f"未预期异常({type(exc).__name__})"
             self.stats.record_failure(reason)
 
             if not submit_confirmed:
-                reused = self.reports.reusable_writer.add_items(group.account_ids)
+                try:
+                    reused = self.reports.reusable_writer.add_items(group.account_ids)
+                except Exception as reuse_exc:
+                    reused = []
+                    ColorLogger.error(f"写入可复用账户清单异常: {reuse_exc}")
                 detail_text = str(exc)
                 ColorLogger.error(
                     f"第 {group.group_index} 组在 [{current_step}] 发生异常: {exc} | 已回收 {len(reused)} 户"
@@ -197,8 +233,11 @@ class ClBatchRunner:
                 detail_text = f"已点击提交确认但后续状态未知，请人工核查创量后台任务 | {exc}"
                 ColorLogger.error(f"第 {group.group_index} 组在提交确认后发生异常（绝不回收账户）: {exc}")
 
-            self.reports.record_failure(
-                group.group_index, group.drama_name, group.account_ids_joined,
-                selected_materials, matched_drama_version, self.mode,
-                current_step, reason, detail_text, shot, elapsed, f"异常跳过:{type(exc).__name__}",
-            )
+            try:
+                self.reports.record_failure(
+                    group.group_index, group.drama_name, group.account_ids_joined,
+                    selected_materials, matched_drama_version, self.mode,
+                    current_step, reason, detail_text, shot, elapsed, f"异常跳过:{type(exc).__name__}",
+                )
+            except Exception as rep_exc:
+                ColorLogger.error(f"第 {group.group_index} 组写入异常报表失败（不影响继续执行后续组）: {rep_exc}")
